@@ -1,21 +1,25 @@
 // tests/test_qwen3_model.cc — 测试 Qwen3Model 类
+//
+// 运行：./tests/test_qwen3_model <model_path> [config_path]
 
 #include "tinyllama/qwen3_model.h"
+#include "test_utils.h"
 #include <iostream>
 #include <iomanip>
 
 using namespace tinyllama;
 
-int main() {
+int main(int argc, char** argv) {
+    testutil::ModelArgs args;
+    if (!testutil::parse_model_args(argc, argv, args)) return 1;
+
     std::cout << "=== Qwen3Model Test ===\n\n";
 
     try {
-        // 加载模型（带配置文件）
-        std::string model_path = "../../models/Qwen3-0.6B/model.safetensors";
-        std::string config_path = "../../models/Qwen3-0.6B/config.json";
-
-        std::cout << "Loading model...\n";
-        Qwen3Model model(model_path, config_path);
+        std::cout << "Loading model from: " << args.model_path << "\n";
+        Qwen3Model model = args.config_path.empty()
+            ? Qwen3Model(args.model_path)
+            : Qwen3Model(args.model_path, args.config_path);
         std::cout << "✓ Model loaded successfully\n\n";
 
         // 打印配置

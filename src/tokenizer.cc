@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "nlohmann/json.hpp"
+#include "json.hpp"
 
 namespace tinyllama {
 

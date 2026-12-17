@@ -26,21 +26,21 @@ else()
 endif()
 
 # ── cuBLAS ────────────────────────────────────────────────────────────────────
-find_package(CUDAToolkit REQUIRED)
+find_package(CUDAToolkit 11.0 REQUIRED)
 
 # ── third-party: safetensors-cpp (header-only, implementation compiled here) ──
 set(SAFETENSORS_DIR ${CMAKE_SOURCE_DIR}/third_party/safetensors-cpp)
 
 # ── Source files ──────────────────────────────────────────────────────────────
-set(TENSOR_SRCS tensor/tensor.cu)
+set(TENSOR_SRCS src/tensor.cu)
 set(OPS_SRCS
-    ops/ops_basic.cu
-    ops/ops_rope.cu
-    ops/ops_attention.cu
-    ops/ops_activation.cu
+    src/ops_basic.cu
+    src/ops_rope.cu
+    src/ops_attention.cu
+    src/ops_activation.cu
 )
-set(LOADER_SRCS loader/loader.cc)
-set(MODEL_SRCS model/qwen3_model.cc)
+set(LOADER_SRCS src/loader.cc)
+set(MODEL_SRCS src/qwen3_model.cc)
 set(TOKENIZER_SRCS src/tokenizer.cc)
 
 # ── Core library ──────────────────────────────────────────────────────────────

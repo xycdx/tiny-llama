@@ -9,7 +9,8 @@
 //  qwen3_model.h — Qwen3 模型权重存储
 //
 //  Usage:
-//    Qwen3Model model("models/Qwen3-0.6B/model.safetensors");
+//    Qwen3Model model("models/Qwen3-8B");            // 目录：自动读取同目录 config.json
+//    Qwen3Model model("models/Qwen3-0.6B/model.safetensors", "models/Qwen3-0.6B/config.json");
 //    Tensor emb = model.get_embedding();
 //    Tensor q_weight = model.get_layer_weight(0, "self_attn.q_proj.weight");
 //
@@ -37,7 +38,7 @@ struct Qwen3Config {
     int64_t max_position_embeddings; // 最大位置编码
     double rms_norm_eps;             // RMS Norm epsilon
     double rope_theta;               // RoPE theta
-    std::string hidden_act;          // 激活函数（silu/gelu）
+    std::string hidden_act;          // 激活函数（silu)
 
     // 从 config.json 加载配置
     static Qwen3Config from_json(const std::string& config_path);
@@ -46,11 +47,11 @@ struct Qwen3Config {
 // Qwen3 模型权重
 class Qwen3Model {
 public:
-    // 从 safetensors 文件加载模型
-    explicit Qwen3Model(const std::string& model_path);
+    // 从 safetensors 加载模型（支持单文件 / 分片索引 / 模型目录）
+    // 若模型所在目录存在 config.json 会自动读取，否则从权重推断配置
+    explicit Qwen3Model(const std::string& model_path,
+                        const std::string& config_path = {});
 
-    // 从 safetensors 文件和配置文件加载模型
-    Qwen3Model(const std::string& model_path, const std::string& config_path);
 
     // 获取模型配置
     const Qwen3Config& config() const { return config_; }
@@ -96,12 +97,13 @@ public:
 
     // ── 推理功能 ──
 
-    // 单次前向传播（不带 KV-cache）
-    // input_ids: [batch, seq_len] 输入 token IDs (Int32)
-    // 返回: [batch, seq_len, vocab_size] logits (Float32)
+    // 自回归生成前向（不带 KV-cache）：只投影最后一个 token 位置。
+    // input_ids: [1, seq_len] Int32；返回 [1, 1, vocab_size] FP32 logits。
+    // todo:支持kvcache
     Tensor forward(const Tensor& input_ids);
 
 private:
+    Tensor forward_hidden(const Tensor& input_ids);
     Qwen3Config config_;
     std::unordered_map<std::string, Tensor> weights_;
 

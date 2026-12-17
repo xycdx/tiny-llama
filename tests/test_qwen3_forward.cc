@@ -1,22 +1,26 @@
 // tests/test_qwen3_forward.cc — 测试 Qwen3Model 的前向传播
+//
+// 运行：./tests/test_qwen3_forward <model_path> [config_path]
 
 #include "tinyllama/qwen3_model.h"
+#include "test_utils.h"
 #include <iostream>
 #include <iomanip>
 #include <cmath>
 
 using namespace tinyllama;
 
-int main() {
+int main(int argc, char** argv) {
+    testutil::ModelArgs args;
+    if (!testutil::parse_model_args(argc, argv, args)) return 1;
+
     std::cout << "=== Qwen3Model Forward Pass Test ===\n\n";
 
     try {
-        // 加载模型
-        std::string model_path = "../../models/Qwen3-0.6B/model.safetensors";
-        std::string config_path = "../../models/Qwen3-0.6B/config.json";
-
-        std::cout << "Loading model...\n";
-        Qwen3Model model(model_path, config_path);
+        std::cout << "Loading model from: " << args.model_path << "\n";
+        Qwen3Model model = args.config_path.empty()
+            ? Qwen3Model(args.model_path)
+            : Qwen3Model(args.model_path, args.config_path);
         std::cout << "✓ Model loaded\n\n";
 
         // 打印配置
@@ -65,26 +69,22 @@ int main() {
         }
         std::cout << "]\n";
 
-        // 验证输出形状
-        bool shape_ok = (logits.ndim() == 3) &&
-                       (logits.dim(0) == batch) &&
-                       (logits.dim(1) == seq_len) &&
-                       (logits.dim(2) == cfg.vocab_size);
-
-        if (!shape_ok) {
-            std::cerr << "[FAIL] Output shape mismatch!\n";
-            std::cerr << "  Expected: [" << batch << ", " << seq_len << ", "
-                      << cfg.vocab_size << "]\n";
+        if (logits.shape() != std::vector<int64_t>{1, 1, cfg.vocab_size}) {
+            std::cerr << "[FAIL] Expected [1, 1, " << cfg.vocab_size << "] logits\n";
             return 1;
         }
-
-        std::cout << "✓ Output shape correct: [batch, seq_len, vocab_size]\n\n";
+        std::cout << "✓ Output shape correct: [1, 1, vocab_size]\n\n";
 
         // 将 logits 拷贝回 CPU 查看一些值
         Tensor logits_cpu = logits.cpu();
+        if (logits_cpu.dtype() != DType::Float32) {
+            std::cerr << "[FAIL] Expected FP32 logits, got "
+                      << testutil::dtype_name(logits_cpu.dtype()) << "\n";
+            return 1;
+        }
         const float* logits_ptr = logits_cpu.data_ptr<float>();
 
-        std::cout << "Sample logits (first token, first 10 vocab entries):\n";
+        std::cout << "Sample logits (first 10 vocabulary entries):\n";
         for (int i = 0; i < 10; ++i) {
             std::cout << "  vocab[" << i << "]: "
                       << std::fixed << std::setprecision(4)
@@ -112,6 +112,7 @@ int main() {
         }
 
         std::cout << "✓ No NaN or Inf in output\n";
+
         std::cout << "\n[PASS] Forward pass test completed successfully!\n";
         return 0;
 
