@@ -1,17 +1,21 @@
-// model/qwen3_model.cc — Qwen3 模型权重存储实现
+// src/qwen3_model.cc — Qwen3 模型权重存储实现
 
 #include "tinyllama/qwen3_model.h"
 #include "tinyllama/loader.h"
 #include "tinyllama/ops.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <stdexcept>
 
 // 使用 nlohmann/json 解析配置文件
 #include "json.hpp"
 
 namespace tinyllama {
+
+namespace fs = std::filesystem;
 
 // ── Qwen3Config ──────────────────────────────────────────────────────────────
 
@@ -42,21 +46,24 @@ Qwen3Config Qwen3Config::from_json(const std::string& config_path) {
 
 // ── Qwen3Model ───────────────────────────────────────────────────────────────
 
-Qwen3Model::Qwen3Model(const std::string& model_path) {
-    // 加载权重
+Qwen3Model::Qwen3Model(const std::string& model_path,
+                       const std::string& config_path) {
+    // Prefer an explicitly supplied config; otherwise auto-discover it beside
+    // the model and infer dimensions from weights only when none is available.
+    std::error_code ec;
+    fs::path p(model_path);
+    fs::path dir = fs::is_directory(p, ec) ? p : p.parent_path();
+    fs::path cfg = config_path.empty() ? dir / "config.json" : fs::path(config_path);
+    bool has_cfg = fs::is_regular_file(cfg, ec);
+    if (has_cfg) config_ = Qwen3Config::from_json(cfg.string());
+
+    // Load all floating weights directly into BF16 storage.
     weights_ = load_safetensors(model_path);
 
     // 从权重推断配置
-    infer_config_from_weights();
-}
-
-Qwen3Model::Qwen3Model(const std::string& model_path,
-                       const std::string& config_path) {
-    // 加载配置
-    config_ = Qwen3Config::from_json(config_path);
-
-    // 加载权重
-    weights_ = load_safetensors(model_path);
+    if (!has_cfg) {
+        infer_config_from_weights();
+    }
 }
 
 void Qwen3Model::infer_config_from_weights() {
@@ -77,29 +84,30 @@ void Qwen3Model::infer_config_from_weights() {
         }
     }
 
+    // Qwen3: q_proj 输出 [num_heads * head_dim, hidden]，k_proj 输出 [num_kv_heads * head_dim, hidden]。
+    // head_dim 无法仅从权重唯一确定（与 n_heads 的组合可得到相同乘积），所以按
+    // Qwen3 常见 head_dim {64, 128} 试探，取能同时整除 q/k、且满足 GQA 比例
+    // （n_heads % n_kv_heads == 0）的第一个组合。
+    // 注意：最可靠的方式是传入 config.json（含 "head_dim" 字段）。
+    int64_t q_dim = -1, k_dim = -1;
     if (has_weight("model.layers.0.self_attn.q_proj.weight")) {
         const auto& q = get_layer_weight(0, "self_attn.q_proj.weight");
-        if (q.ndim() == 2) {
-            // q_proj: [num_heads * head_dim, hidden_size]
-            int64_t q_dim = q.dim(0);
-            config_.num_attention_heads = q_dim / config_.hidden_size;
-        }
+        if (q.ndim() == 2) q_dim = q.dim(0);
     }
-
     if (has_weight("model.layers.0.self_attn.k_proj.weight")) {
         const auto& k = get_layer_weight(0, "self_attn.k_proj.weight");
-        if (k.ndim() == 2) {
-            // k_proj: [num_kv_heads * head_dim, hidden_size]
-            int64_t k_dim = k.dim(0);
-            config_.num_key_value_heads = k_dim / config_.hidden_size;
-        }
+        if (k.ndim() == 2) k_dim = k.dim(0);
     }
-
-    // 推断 head_dim
-    if (config_.num_attention_heads > 0) {
-        if (has_weight("model.layers.0.self_attn.q_proj.weight")) {
-            const auto& q = get_layer_weight(0, "self_attn.q_proj.weight");
-            config_.head_dim = q.dim(0) / config_.num_attention_heads;
+    for (int64_t hd : {int64_t(64), int64_t(128)}) {
+        if (q_dim > 0 && k_dim > 0 && q_dim % hd == 0 && k_dim % hd == 0) {
+            int64_t nh  = q_dim / hd;
+            int64_t nkv = k_dim / hd;
+            if (nh > 0 && nkv > 0 && nh % nkv == 0) {
+                config_.head_dim            = hd;
+                config_.num_attention_heads = nh;
+                config_.num_key_value_heads = nkv;
+                break;
+            }
         }
     }
 
@@ -197,13 +205,13 @@ void Qwen3Model::to_cpu() {
 
 Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx) {
     // Qwen3 Transformer Layer (简化版本)
-    // 1. Input LayerNorm + Self-Attention + Residual
-    // 2. Post-Attention LayerNorm + FFN + Residual
+    // 1. Input RMSNorm + Self-Attention + Residual
+    // 2. Post-Attention RMSNorm + FFN + Residual
 
     const auto& cfg = config_;
 
     // ── Self-Attention ──
-    // Input LayerNorm
+    // Input RMSNorm
     const auto& ln1_weight = get_layer_weight(layer_idx, "input_layernorm.weight");
     Tensor normed = ops::rms_norm(x, ln1_weight, cfg.rms_norm_eps);
 
@@ -213,25 +221,30 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx) {
     const auto& wv = get_layer_weight(layer_idx, "self_attn.v_proj.weight");
     const auto& wo = get_layer_weight(layer_idx, "self_attn.o_proj.weight");
 
-    Tensor empty_bias;  // Qwen3 没有 bias
+    std::string qn_name = "model.layers." + std::to_string(layer_idx) +
+                          ".self_attn.q_norm.weight";
+    std::string kn_name = "model.layers." + std::to_string(layer_idx) +
+                          ".self_attn.k_norm.weight";
 
-    // 使用 MHA op（支持 GQA）
+    // 使用 MHA op（支持 GQA + Qwen3 QK-Norm + RoPE theta）
     Tensor attn_output = ops::mha(
-        normed,
-        wq, empty_bias,
-        wk, empty_bias,
-        wv, empty_bias,
-        wo, empty_bias,
-        cfg.num_attention_heads,  // n_heads = 16
-        cfg.num_key_value_heads   // n_kv_heads = 8 (GQA)
-        // kv_cache, pos_offset 使用默认值
+        normed, wq, wk, wv, wo,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        nullptr, nullptr, 0,
+        static_cast<float>(cfg.rope_theta),
+        has_weight(qn_name)
+            ? &get_layer_weight(layer_idx, "self_attn.q_norm.weight") : nullptr,
+        has_weight(kn_name)
+            ? &get_layer_weight(layer_idx, "self_attn.k_norm.weight") : nullptr,
+        static_cast<float>(cfg.rms_norm_eps)
     );
 
     // Residual connection
     Tensor hidden = ops::add(x, attn_output);
 
     // ── FFN (SwiGLU) ──
-    // Post-attention LayerNorm
+    // Post-attention RMSNorm
     const auto& ln2_weight = get_layer_weight(layer_idx, "post_attention_layernorm.weight");
     normed = ops::rms_norm(hidden, ln2_weight, cfg.rms_norm_eps);
 
@@ -240,14 +253,14 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx) {
     const auto& w_up = get_layer_weight(layer_idx, "mlp.up_proj.weight");
     const auto& w_down = get_layer_weight(layer_idx, "mlp.down_proj.weight");
 
-    Tensor gate = ops::linear(normed, w_gate, empty_bias);
-    Tensor up = ops::linear(normed, w_up, empty_bias);
+    Tensor gate = ops::linear(normed, w_gate);
+    Tensor up = ops::linear(normed, w_up);
 
     // SwiGLU: silu(gate) * up
     Tensor activated = ops::mul(ops::silu(gate), up);
 
     // Down projection
-    Tensor ffn_output = ops::linear(activated, w_down, empty_bias);
+    Tensor ffn_output = ops::linear(activated, w_down);
 
     // Residual connection
     hidden = ops::add(hidden, ffn_output);
@@ -255,28 +268,37 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx) {
     return hidden;
 }
 
-Tensor Qwen3Model::forward(const Tensor& input_ids) {
+Tensor Qwen3Model::forward_hidden(const Tensor& input_ids) {
     // input_ids: [batch, seq_len] Int32
 
-    // 1. Token embedding
+    // Host-side progress only; use CUDA_LAUNCH_BLOCKING=1 for synchronous diagnosis.
+    const bool trace = std::getenv("TINYLLAMA_TRACE_FORWARD") != nullptr;
+    if (trace) std::fprintf(stderr, "[forward] embedding\n");
     const auto& emb_table = get_embedding();
     Tensor hidden = ops::embedding(emb_table, input_ids);  // [batch, seq, hidden_size]
 
     // 2. Transformer layers
     for (int i = 0; i < config_.num_hidden_layers; ++i) {
+        if (trace) std::fprintf(stderr, "[forward] layer %d/%lld\n", i + 1,
+                                static_cast<long long>(config_.num_hidden_layers));
         hidden = forward_layer(hidden, i);
     }
+    if (trace) std::fprintf(stderr, "[forward] transformer layers complete\n");
+    return hidden;
+}
 
-    // 3. Final LayerNorm
-    const auto& norm_weight = get_norm();
-    hidden = ops::rms_norm(hidden, norm_weight, config_.rms_norm_eps);
+Tensor Qwen3Model::forward(const Tensor& input_ids) {
+    if (input_ids.ndim() != 2 || input_ids.dim(0) != 1 || input_ids.dim(1) < 1)
+        throw std::invalid_argument("forward: expected [1, seq_len] with seq_len > 0");
 
-    // 4. LM head (output projection)
-    const auto& lm_head_weight = get_lm_head();
-    Tensor empty_bias;
-    Tensor logits = ops::linear(hidden, lm_head_weight, empty_bias);  // [batch, seq, vocab_size]
-
-    return logits;
+    Tensor hidden = forward_hidden(input_ids);
+    // The final norm and projection are row-local. Keep hidden alive for this view.
+    const int64_t width = hidden.dim(-1);
+    const size_t offset = (hidden.numel() - width) * dtype_size(hidden.dtype());
+    Tensor last(hidden.data_ptr<uint8_t>() + offset, {1, 1, width}, {width, width, 1},
+                hidden.dtype(), hidden.device());
+    Tensor normed = ops::rms_norm(last, get_norm(), config_.rms_norm_eps);
+    return ops::linear_fp32(normed, get_lm_head());
 }
 
 }  // namespace tinyllama

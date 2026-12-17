@@ -1,22 +1,26 @@
 // tests/test_qwen3_cuda.cc — 测试 Qwen3Model 的 CUDA 功能
+//
+// 运行：./tests/test_qwen3_cuda <model_path> [config_path]
 
 #include "tinyllama/qwen3_model.h"
+#include "test_utils.h"
 #include <iostream>
 #include <iomanip>
-#include <unistd.h>
 
 using namespace tinyllama;
 
-int main() {
+int main(int argc, char** argv) {
+    testutil::ModelArgs args;
+    if (!testutil::parse_model_args(argc, argv, args)) return 1;
+
     std::cout << "=== Qwen3Model CUDA Transfer Test ===\n\n";
 
     try {
         // 加载模型（默认在 CPU）
-        std::string model_path = "../../models/Qwen3-0.6B/model.safetensors";
-        std::string config_path = "../../models/Qwen3-0.6B/config.json";
-
-        std::cout << "Loading model to CPU...\n";
-        Qwen3Model model(model_path, config_path);
+        std::cout << "Loading model from: " << args.model_path << " to CPU...\n";
+        Qwen3Model model = args.config_path.empty()
+            ? Qwen3Model(args.model_path)
+            : Qwen3Model(args.model_path, args.config_path);
         std::cout << "✓ Model loaded on CPU\n\n";
 
         // 验证初始设备
@@ -36,7 +40,6 @@ int main() {
         std::cout << "Transferring model to CUDA...\n";
         model.to_cuda();
         std::cout << "✓ Transfer complete\n\n";
-        sleep(20);
 
         // 验证转移后的设备
         std::cout << "Checking device after to_cuda() (should be CUDA):\n";

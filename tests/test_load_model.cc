@@ -1,10 +1,13 @@
-// tests/test_load_model.cc — 测试从 models/ 目录加载真实模型
+// tests/test_load_model.cc — 测试从指定路径加载真实模型
 //
 // 编译并运行：
-//   cd build && make test_load_model && ./tests/test_load_model
+//   cd build && make test_load_model
+//   ./tests/test_load_model <model_path> [config_path]
+//     model_path: 模型目录、单个 .safetensors 文件或 *.safetensors.index.json
 
 #include "tinyllama/loader.h"
 #include "tinyllama/tensor.h"
+#include "test_utils.h"
 
 #include <iostream>
 #include <string>
@@ -12,8 +15,10 @@
 
 using namespace tinyllama;
 
-int main() {
-    std::string model_path = "../../models/Qwen3-0.6B/model.safetensors";
+int main(int argc, char** argv) {
+    testutil::ModelArgs args;
+    if (!testutil::parse_model_args(argc, argv, args)) return 1;
+    const std::string& model_path = args.model_path;
 
     std::cout << "=== Safetensors Model Loading Test ===\n\n";
     std::cout << "Loading model from: " << model_path << "\n";
@@ -40,7 +45,7 @@ int main() {
             }
             total_params += params;
 
-            size_t bytes = params * sizeof(float);  // 所有 tensor 都转换为 F32
+            size_t bytes = params * dtype_size(tensor.dtype());
             total_bytes += bytes;
 
             // 只打印前 10 个 tensor 的详细信息
@@ -54,7 +59,7 @@ int main() {
                 std::cout << "]\n";
                 std::cout << "   Params: " << params << "\n";
                 std::cout << "   Device: " << (tensor.device() == Device::CPU ? "CPU" : "CUDA") << "\n";
-                std::cout << "   DType: " << (tensor.dtype() == DType::Float32 ? "Float32" : "Int32") << "\n\n";
+                std::cout << "   DType: " << testutil::dtype_name(tensor.dtype()) << "\n\n";
             }
             count++;
         }
@@ -67,7 +72,7 @@ int main() {
         std::cout << "Summary:\n";
         std::cout << "  Total parameters: " << total_params << " ("
                   << (total_params / 1e6) << "M)\n";
-        std::cout << "  Total memory (F32): " << (total_bytes / 1024.0 / 1024.0)
+        std::cout << "  Total memory (loaded dtype): " << (total_bytes / 1024.0 / 1024.0)
                   << " MB\n";
 
         // 验证一些关键层是否存在

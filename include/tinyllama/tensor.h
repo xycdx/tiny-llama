@@ -37,13 +37,14 @@ namespace tinyllama {
 // ─────────────────────────────────────────────────────────
 //  DType / Device
 // ─────────────────────────────────────────────────────────
-enum class DType  { Float32, Float16, Int8, Int32 };
+enum class DType  { Float32, Float16, Int8, Int32, BFloat16 };
 enum class Device { CPU, CUDA };
 
 inline size_t dtype_size(DType d) {
     switch (d) {
         case DType::Float32: return 4;
-        case DType::Float16: return 2;
+        case DType::Float16:
+        case DType::BFloat16: return 2;
         case DType::Int8:    return 1;
         case DType::Int32:   return 4;
     }

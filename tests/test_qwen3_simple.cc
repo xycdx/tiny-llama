@@ -1,21 +1,25 @@
 // tests/test_qwen3_simple.cc — 简单测试 Qwen3 单层
+//
+// 运行：./tests/test_qwen3_simple <model_path> [config_path]
 
 #include "tinyllama/qwen3_model.h"
 #include "tinyllama/ops.h"
+#include "test_utils.h"
 #include <iostream>
 
 using namespace tinyllama;
 
-int main() {
+int main(int argc, char** argv) {
+    testutil::ModelArgs args;
+    if (!testutil::parse_model_args(argc, argv, args)) return 1;
+
     std::cout << "=== Qwen3 Simple Test ===\n\n";
 
     try {
-        // 加载模型
-        std::string model_path = "../../models/Qwen3-0.6B/model.safetensors";
-        std::string config_path = "../../models/Qwen3-0.6B/config.json";
-
-        std::cout << "Loading model...\n";
-        Qwen3Model model(model_path, config_path);
+        std::cout << "Loading model from: " << args.model_path << "\n";
+        Qwen3Model model = args.config_path.empty()
+            ? Qwen3Model(args.model_path)
+            : Qwen3Model(args.model_path, args.config_path);
         model.to_cuda();
         std::cout << "✓ Model loaded on CUDA\n\n";
 
@@ -36,17 +40,11 @@ int main() {
         std::cout << "  Embedding output shape: [" << hidden.dim(0) << ", "
                   << hidden.dim(1) << ", " << hidden.dim(2) << "]\n";
 
-        // 检查 embedding 输出
+        // 检查 embedding 输出（dtype 可能是 BF16 或 FP32）
         Tensor hidden_cpu = hidden.cpu();
-        const float* h_ptr = hidden_cpu.data_ptr<float>();
-        bool emb_ok = true;
-        for (int i = 0; i < 10; ++i) {
-            if (h_ptr[i] != h_ptr[i]) {  // NaN check
-                emb_ok = false;
-                break;
-            }
-        }
-        std::cout << "  Embedding values: " << (emb_ok ? "OK" : "NaN") << "\n\n";
+        bool emb_ok = !testutil::tensor_has_nan(hidden_cpu, 10);
+        std::cout << "  Embedding values: " << (emb_ok ? "OK" : "NaN")
+                  << " (" << testutil::dtype_name(hidden_cpu.dtype()) << ")\n\n";
 
         if (!emb_ok) {
             std::cerr << "[FAIL] Embedding produced NaN\n";
@@ -59,14 +57,7 @@ int main() {
         Tensor normed = ops::rms_norm(hidden, ln_weight, cfg.rms_norm_eps);
 
         Tensor normed_cpu = normed.cpu();
-        const float* n_ptr = normed_cpu.data_ptr<float>();
-        bool norm_ok = true;
-        for (int i = 0; i < 10; ++i) {
-            if (n_ptr[i] != n_ptr[i]) {
-                norm_ok = false;
-                break;
-            }
-        }
+        bool norm_ok = !testutil::tensor_has_nan(normed_cpu, 10);
         std::cout << "  RMS norm values: " << (norm_ok ? "OK" : "NaN") << "\n\n";
 
         if (!norm_ok) {
@@ -79,19 +70,11 @@ int main() {
         const auto& wq = model.get_layer_weight(0, "self_attn.q_proj.weight");
         std::cout << "  Q weight shape: [" << wq.dim(0) << ", " << wq.dim(1) << "]\n";
 
-        Tensor empty_bias;
-        Tensor q = ops::linear(normed, wq, empty_bias);
+        Tensor q = ops::linear(normed, wq);
         std::cout << "  Q output shape: [" << q.dim(0) << ", " << q.dim(1) << ", " << q.dim(2) << "]\n";
 
         Tensor q_cpu = q.cpu();
-        const float* q_ptr = q_cpu.data_ptr<float>();
-        bool q_ok = true;
-        for (int i = 0; i < 10; ++i) {
-            if (q_ptr[i] != q_ptr[i]) {
-                q_ok = false;
-                break;
-            }
-        }
+        bool q_ok = !testutil::tensor_has_nan(q_cpu, 10);
         std::cout << "  Q values: " << (q_ok ? "OK" : "NaN") << "\n\n";
 
         if (!q_ok) {
