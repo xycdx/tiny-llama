@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -161,6 +162,7 @@ struct Generation {
     std::shared_ptr<Qwen3Model> model;
     const Qwen3Tokenizer* tokenizer = nullptr;
     std::vector<int32_t> ids;
+    std::optional<Qwen3KVCache> cache;
     std::string text;
     std::string resp_id;
     std::string model_name;
@@ -180,11 +182,14 @@ struct Generation {
     // Both response modes sample exactly one token per step. The blocking D2H
     // copy also waits for any GPU work still pending when forward returns.
     const char* step() {
-        bool first = completion_tokens() == 0;
-        Tensor input({1, static_cast<int64_t>(ids.size())}, DType::Int32, Device::CUDA);
-        input.copy_from_cpu(ids.data(), ids.size() * sizeof(int32_t));
-        // todo: continous batch
-        Tensor logits = model->forward(input);
+        // Allocate on the first step so SSE can still send its role chunk first.
+        if (!cache)
+            cache.emplace(model->config(), static_cast<int64_t>(prompt_tokens) + max_new_tokens);
+        const int64_t offset = cache->length();
+        const int64_t count = static_cast<int64_t>(ids.size()) - offset;
+        Tensor input({1, count}, DType::Int32, Device::CUDA);
+        input.copy_from_cpu(ids.data() + offset, count * sizeof(int32_t));
+        Tensor logits = model->forward(input, &*cache);
         if (logits.dtype() != DType::Float32 || logits.numel() != model->config().vocab_size ||
             logits.numel() == 0)
             throw std::runtime_error("expected one row of FP32 logits");
@@ -301,6 +306,10 @@ static bool stream_step(Generation& st, size_t offset, httplib::DataSink& sink) 
 
 int main(int argc, char** argv) {
     ServerArgs args = parse_args(argc, argv);
+    if (args.max_new_tokens <= 0) {
+        fprintf(stderr, "[server] --max-tokens must be positive\n");
+        return 1;
+    }
 
     // ── Tokenizer：优先用 --tokenizer，否则自动找模型目录下的 tokenizer.json ──
     args.tokenizer_path = resolve_tokenizer_path(args);
@@ -360,7 +369,17 @@ int main(int argc, char** argv) {
             st->trace(std::string("tokenize start stream=") + (stream ? "true" : "false") +
                       " max_tokens=" + std::to_string(st->max_new_tokens));
             st->ids = tokenizer.encode(build_prompt(body["messages"]));
-            st->prompt_tokens = static_cast<int>(st->ids.size());
+            const int64_t prompt_size = static_cast<int64_t>(st->ids.size());
+            const int64_t context_limit = model->config().max_position_embeddings;
+            if (prompt_size == 0 || prompt_size > context_limit ||
+                st->max_new_tokens > context_limit - prompt_size) {
+                res.status = 400;
+                res.set_content(json{{"error", json{
+                    {"message", "Prompt must be non-empty and prompt tokens plus max_tokens must fit the model context"},
+                    {"type", "invalid_request_error"}}}}.dump(), "application/json");
+                return;
+            }
+            st->prompt_tokens = static_cast<int>(prompt_size);
             st->trace("prompt_tokens=" + std::to_string(st->prompt_tokens));
 
             if (stream) {

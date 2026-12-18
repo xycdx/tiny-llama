@@ -7,6 +7,7 @@
 #include <iostream>
 #include <iomanip>
 #include <cmath>
+#include <stdexcept>
 
 using namespace tinyllama;
 
@@ -112,6 +113,43 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "✓ No NaN or Inf in output\n";
+
+        // Test the cache with a two-token prefill and two single-token appends.
+        Qwen3KVCache cache(cfg, seq_len);
+        const auto upload = [&](int offset, int count) {
+            Tensor input({1, count}, DType::Int32, Device::CUDA);
+            input.copy_from_cpu(ids_ptr + offset, count * sizeof(int32_t));
+            return input;
+        };
+        const auto check_cached_logits = [&](int offset, int count, const Tensor& expected) {
+            Tensor actual = model.forward(upload(offset, count), &cache).cpu();
+            if (cache.length() != offset + count || actual.shape() != expected.shape() ||
+                actual.dtype() != DType::Float32)
+                throw std::runtime_error("invalid KV cache length or logits shape/dtype");
+            const auto* a = actual.data_ptr<float>();
+            const auto* e = expected.data_ptr<float>();
+            for (int64_t i = 0; i < actual.numel(); ++i) {
+                // Chunking can change BF16 rounding due to different GEMM shapes.
+                if (!std::isfinite(a[i]) || !std::isfinite(e[i]) ||
+                    std::abs(a[i] - e[i]) > 0.15f + 0.02f * std::abs(e[i]))
+                    throw std::runtime_error("cached logits differ from full forward at prefix " +
+                                             std::to_string(offset + count) + ", vocab index " +
+                                             std::to_string(i));
+            }
+        };
+        check_cached_logits(0, 2, model.forward(upload(0, 2)).cpu());
+        check_cached_logits(2, 1, model.forward(upload(0, 3)).cpu());
+        check_cached_logits(3, 1, logits_cpu);
+
+        bool rejected = false;
+        try {
+            model.forward(upload(0, 1), &cache);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected || cache.length() != seq_len)
+            throw std::runtime_error("full KV cache accepted another token or changed length");
+        std::cout << "✓ Cached logits match full forward; capacity overflow rejected\n";
 
         std::cout << "\n[PASS] Forward pass test completed successfully!\n";
         return 0;

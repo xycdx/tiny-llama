@@ -8,7 +8,7 @@
 #include <string>
 
 namespace tinyllama {
-
+//todo cudaMallocAsync
 std::shared_ptr<void> cuda_alloc(size_t bytes) {
     void* ptr = nullptr;
     CUDA_CHECK(cudaMalloc(&ptr, bytes));

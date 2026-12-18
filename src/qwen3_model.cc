@@ -44,6 +44,20 @@ Qwen3Config Qwen3Config::from_json(const std::string& config_path) {
     return cfg;
 }
 
+Qwen3KVCache::Qwen3KVCache(const Qwen3Config& config, int64_t capacity, int64_t batch_size)
+    : batch_size_(batch_size), capacity_(capacity) {
+    if (batch_size <= 0 || capacity <= 0 || capacity > config.max_position_embeddings ||
+        config.num_hidden_layers <= 0 || config.num_key_value_heads <= 0 || config.head_dim <= 0)
+        throw std::invalid_argument("Qwen3KVCache: invalid cache dimensions or capacity");
+
+    const std::vector<int64_t> shape{batch_size, capacity, config.num_key_value_heads, config.head_dim};
+    layers_.reserve(config.num_hidden_layers);
+    for (int64_t i = 0; i < config.num_hidden_layers; ++i) {
+        layers_.push_back({Tensor(shape, DType::BFloat16, Device::CUDA),
+                           Tensor(shape, DType::BFloat16, Device::CUDA)});
+    }
+}
+
 // ── Qwen3Model ───────────────────────────────────────────────────────────────
 
 Qwen3Model::Qwen3Model(const std::string& model_path,
@@ -203,7 +217,8 @@ void Qwen3Model::to_cpu() {
 
 // ── 推理功能 ─────────────────────────────────────────────────────────────────
 
-Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx) {
+Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx,
+                                Qwen3KVCache::Layer* cache, int64_t pos_offset) const {
     // Qwen3 Transformer Layer (简化版本)
     // 1. Input RMSNorm + Self-Attention + Residual
     // 2. Post-Attention RMSNorm + FFN + Residual
@@ -231,7 +246,9 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx) {
         normed, wq, wk, wv, wo,
         cfg.num_attention_heads,
         cfg.num_key_value_heads,
-        nullptr, nullptr, 0,
+        cache ? &cache->k : nullptr,
+        cache ? &cache->v : nullptr,
+        pos_offset,
         static_cast<float>(cfg.rope_theta),
         has_weight(qn_name)
             ? &get_layer_weight(layer_idx, "self_attn.q_norm.weight") : nullptr,
@@ -268,8 +285,8 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx) {
     return hidden;
 }
 
-Tensor Qwen3Model::forward_hidden(const Tensor& input_ids) {
-    // input_ids: [batch, seq_len] Int32
+Tensor Qwen3Model::forward_hidden(const Tensor& input_ids, Qwen3KVCache* cache) const {
+    const int64_t pos_offset = cache ? cache->length_ : 0;
 
     // Host-side progress only; use CUDA_LAUNCH_BLOCKING=1 for synchronous diagnosis.
     const bool trace = std::getenv("TINYLLAMA_TRACE_FORWARD") != nullptr;
@@ -281,24 +298,38 @@ Tensor Qwen3Model::forward_hidden(const Tensor& input_ids) {
     for (int i = 0; i < config_.num_hidden_layers; ++i) {
         if (trace) std::fprintf(stderr, "[forward] layer %d/%lld\n", i + 1,
                                 static_cast<long long>(config_.num_hidden_layers));
-        hidden = forward_layer(hidden, i);
+        hidden = forward_layer(hidden, i, cache ? &cache->layers_[i] : nullptr, pos_offset);
     }
     if (trace) std::fprintf(stderr, "[forward] transformer layers complete\n");
     return hidden;
 }
 
-Tensor Qwen3Model::forward(const Tensor& input_ids) {
+Tensor Qwen3Model::forward(const Tensor& input_ids, Qwen3KVCache* cache) const {
     if (input_ids.ndim() != 2 || input_ids.dim(0) != 1 || input_ids.dim(1) < 1)
         throw std::invalid_argument("forward: expected [1, seq_len] with seq_len > 0");
 
-    Tensor hidden = forward_hidden(input_ids);
+    const int64_t seq_len = input_ids.dim(1);
+    if (cache) {
+        if (cache->batch_size_ != input_ids.dim(0) ||
+            cache->layers_.size() != static_cast<size_t>(config_.num_hidden_layers) ||
+            cache->layers_.front().k.dim(2) != config_.num_key_value_heads ||
+            cache->layers_.front().k.dim(3) != config_.head_dim)
+            throw std::invalid_argument("forward: KV cache does not match input or model dimensions");
+        if (seq_len > cache->capacity_ - cache->length_ ||
+            seq_len > config_.max_position_embeddings - cache->length_)
+            throw std::invalid_argument("forward: input exceeds KV cache or model context capacity");
+    }
+
+    Tensor hidden = forward_hidden(input_ids, cache);
     // The final norm and projection are row-local. Keep hidden alive for this view.
     const int64_t width = hidden.dim(-1);
     const size_t offset = (hidden.numel() - width) * dtype_size(hidden.dtype());
     Tensor last(hidden.data_ptr<uint8_t>() + offset, {1, 1, width}, {width, width, 1},
                 hidden.dtype(), hidden.device());
     Tensor normed = ops::rms_norm(last, get_norm(), config_.rms_norm_eps);
-    return ops::linear_fp32(normed, get_lm_head());
+    Tensor logits = ops::linear_fp32(normed, get_lm_head());
+    if (cache) cache->length_ += seq_len;
+    return logits;
 }
 
 }  // namespace tinyllama

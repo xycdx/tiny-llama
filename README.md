@@ -8,14 +8,8 @@ A minimal LLM inference engine built from scratch in C++/CUDA.
 - Qwen3 BPE tokenizer and greedy text generation.
 - OpenAI-compatible HTTP server with streaming responses.
 - BF16 inference operators with FP32 GEMM accumulation and reductions.
-- Operator-level optional KV buffers; the current model generation path recomputes the full context and does not yet use a model-level KV cache.
+- Request-local BF16 KV cache: the server prefills the prompt once, then decodes one token per forward pass. Each layer reserves K/V buffers of shape `[batch, capacity, kv_heads, head_dim]`; server requests currently use `batch = 1`.
 
-## Roadmap
-
-- [ ] Load weights from `gguf` format
-- [ ] Flash Attention kernel
-- [ ] CUDA Graph for static decode loop
-- [ ] Benchmark suite vs llama.cpp
 
 ## Inference precision
 
@@ -34,11 +28,9 @@ internal accumulation and logits type, not a selectable model precision.
 
 ```sh
 
-mkdir build && cd build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=90
 
-cmake ..
-
-make -j8
+cmake --build build -j8
 ```
 
 ## Test
@@ -47,35 +39,18 @@ make -j8
 # 运行所有测试
 cd build
 ctest
+```
 
 # 不依赖真实模型的精度测试
+```
 ctest -R '^(bf16_loader|bf16_ops)$' --output-on-failure
 ```
-
-## VSCode Extension
+# 单条请求
 ```
-claude code
-C/C++
-CMake
-```
-
-## claude code api
-```
-vim ~/.claude/config.json
-{
-"primaryApiKey": "ca"
-}
-
-vim ~/.claude/settings.json
-{
-  "env": {
-    "ANTHROPIC_AUTH_TOKEN": "替换为您的API Key",
-    "ANTHROPIC_BASE_URL": "https://claudecode.top/claude-code",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1
-  },
-  "permissions": {
-    "allow": [],
-    "deny": []
-  }
-}
+curl http://127.0.0.1:8090/v1/chat/completions   -H 'Content-Type: application/json'   -d '{
+    "model": "qwen3",
+    "messages": [{"role": "user", "content": "请用中文解释 Transformer 的注意力机制。"}],
+    "max_tokens": 2048,
+    "stream": false
+  }'
 ```

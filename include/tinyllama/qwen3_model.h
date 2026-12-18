@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tensor.h"
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,6 +43,29 @@ struct Qwen3Config {
 
     // 从 config.json 加载配置
     static Qwen3Config from_json(const std::string& config_path);
+};
+
+// 由调用方按请求持有，不在请求之间共享。
+// todo: paged attention
+class Qwen3KVCache {
+public:
+    Qwen3KVCache(const Qwen3Config& config, int64_t capacity, int64_t batch_size = 1);
+    Qwen3KVCache(const Qwen3KVCache&) = delete;
+    Qwen3KVCache& operator=(const Qwen3KVCache&) = delete;
+
+    int64_t length() const { return length_; }
+
+private:
+    friend class Qwen3Model;
+
+    struct Layer {
+        Tensor k, v;  // CUDA BF16 [batch, capacity, n_kv_heads, head_dim]
+    };
+
+    int64_t batch_size_;
+    int64_t capacity_;
+    int64_t length_ = 0;  // 所有层共用的有效前缀长度
+    std::vector<Layer> layers_;
 };
 
 // Qwen3 模型权重
@@ -97,13 +121,12 @@ public:
 
     // ── 推理功能 ──
 
-    // 自回归生成前向（不带 KV-cache）：只投影最后一个 token 位置。
     // input_ids: [1, seq_len] Int32；返回 [1, 1, vocab_size] FP32 logits。
-    // todo:支持kvcache
-    Tensor forward(const Tensor& input_ids);
+    // 带缓存时只传入尚未缓存的 token；不带缓存时传入完整序列。
+    Tensor forward(const Tensor& input_ids, Qwen3KVCache* cache = nullptr) const;
 
 private:
-    Tensor forward_hidden(const Tensor& input_ids);
+    Tensor forward_hidden(const Tensor& input_ids, Qwen3KVCache* cache) const;
     Qwen3Config config_;
     std::unordered_map<std::string, Tensor> weights_;
 
@@ -111,7 +134,8 @@ private:
     void infer_config_from_weights();
 
     // Transformer 单层前向传播
-    Tensor forward_layer(const Tensor& x, int layer_idx);
+    Tensor forward_layer(const Tensor& x, int layer_idx,
+                         Qwen3KVCache::Layer* cache, int64_t pos_offset) const;
 };
 
 }  // namespace tinyllama
