@@ -17,6 +17,7 @@ struct Session {
     Qwen3Model model;
     std::vector<int32_t> prompt_ids;
     std::optional<Qwen3KVCache> cache;
+    std::optional<Qwen3Workspace> workspace;
     int32_t next_id = 0;
 
     Session(const char* model_dir, const char* prompt, int64_t decode_steps)
@@ -31,6 +32,7 @@ struct Session {
             throw std::invalid_argument("prompt plus decode steps must fit the model context");
         model.to_cuda();
         cache.emplace(cfg, count + decode_steps);
+        workspace.emplace(cfg, 1);
     }
 
     void step() {
@@ -38,7 +40,7 @@ struct Session {
         const auto count = prefill ? static_cast<int64_t>(prompt_ids.size()) : 1;
         Tensor input({1, count}, DType::Int32, Device::CUDA);
         input.copy_from_cpu(prefill ? prompt_ids.data() : &next_id, count * sizeof(int32_t));
-        const Tensor logits = model.forward(input, &*cache).cpu();
+        const Tensor logits = model.forward(input, &*cache, prefill ? nullptr : &*workspace).cpu();
         const auto* scores = logits.data_ptr<float>();
         // Match the server's CPU greedy sampling, but ignore EOS for fixed-length profiling.
         next_id = static_cast<int32_t>(std::max_element(scores, scores + logits.numel()) - scores);

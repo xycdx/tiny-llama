@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -159,10 +160,14 @@ static size_t utf8_safe_end(const std::string& s, size_t from) {
 // Generation state belongs to one request, not to the shared model.
 struct Generation {
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point decode_started;
+    int64_t decode_steps = 0;
     std::shared_ptr<Qwen3Model> model;
     const Qwen3Tokenizer* tokenizer = nullptr;
     std::vector<int32_t> ids;
     std::optional<Qwen3KVCache> cache;
+    std::shared_ptr<Qwen3Workspace> workspace;
+    std::mutex* workspace_mutex = nullptr;
     std::string text;
     std::string resp_id;
     std::string model_name;
@@ -172,6 +177,20 @@ struct Generation {
     size_t emitted_bytes = 0;
 
     int completion_tokens() const { return static_cast<int>(ids.size()) - prompt_tokens; }
+
+    // Decode-only throughput: single-token cached forward steps after prefill.
+    double decode_tps() const {
+        if (decode_steps <= 0) return 0.0;
+        double seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - decode_started).count();
+        return seconds > 0.0 ? static_cast<double>(decode_steps) / seconds : 0.0;
+    }
+
+    std::string tps_str() const {
+        char buf[32];
+        snprintf(buf, sizeof(buf), " decode_tps=%.1f", decode_tps());
+        return buf;
+    }
 
     void trace(const std::string& event) const {
         auto elapsed = std::chrono::steady_clock::now() - started;
@@ -183,13 +202,28 @@ struct Generation {
     // copy also waits for any GPU work still pending when forward returns.
     const char* step() {
         // Allocate on the first step so SSE can still send its role chunk first.
-        if (!cache)
+        if (!cache) {
             cache.emplace(model->config(), static_cast<int64_t>(prompt_tokens) + max_new_tokens);
+        }
         const int64_t offset = cache->length();
         const int64_t count = static_cast<int64_t>(ids.size()) - offset;
         Tensor input({1, count}, DType::Int32, Device::CUDA);
         input.copy_from_cpu(ids.data() + offset, count * sizeof(int32_t));
-        Tensor logits = model->forward(input, &*cache);
+        std::unique_lock<std::mutex> workspace_lock;
+        if (completion_tokens() > 0) {
+            // Steps after prefill are single-token cached decode steps.
+            if (decode_steps == 0) decode_started = std::chrono::steady_clock::now();
+            ++decode_steps;
+        }
+        Tensor logits;
+        if (count == 1) {
+            if (!workspace || !workspace_mutex)
+                throw std::runtime_error("decode workspace is not initialized");
+            workspace_lock = std::unique_lock<std::mutex>(*workspace_mutex);
+            logits = model->forward(input, &*cache, workspace.get());
+        } else {
+            logits = model->forward(input, &*cache);
+        }
         if (logits.dtype() != DType::Float32 || logits.numel() != model->config().vocab_size ||
             logits.numel() == 0)
             throw std::runtime_error("expected one row of FP32 logits");
@@ -202,7 +236,8 @@ struct Generation {
         if (bytes.empty()) throw std::runtime_error("undecodable token id=" + std::to_string(id));
         text += bytes;
         ids.push_back(id);
-        if (completion_tokens() % 32 == 0) trace("generated=" + std::to_string(completion_tokens()));
+        if (completion_tokens() % 32 == 0)
+            trace("generated=" + std::to_string(completion_tokens()) + tps_str());
         return completion_tokens() >= max_new_tokens ? "length" : nullptr;
     }
 };
@@ -293,7 +328,8 @@ static bool stream_step(Generation& st, size_t offset, httplib::DataSink& sink) 
         json usage = {{"prompt_tokens", st.prompt_tokens}, {"completion_tokens", n},
                       {"total_tokens", st.prompt_tokens + n}};
         if (!send(sse_chunk(st, json::object(), reason, &usage))) return false;
-        st.trace(std::string("finish=") + reason + " completion_tokens=" + std::to_string(n));
+        st.trace(std::string("finish=") + reason + " completion_tokens=" + std::to_string(n) +
+                 st.tps_str());
     } catch (const std::exception& e) {
         st.trace(std::string("stream error: ") + e.what());
         json err = {{"error", {{"message", e.what()}, {"type", "server_error"}}}};
@@ -325,6 +361,8 @@ int main(int argc, char** argv) {
     printf("[server] Loading model: %s (bf16)\n", args.model_path.c_str());
     auto model = std::make_shared<Qwen3Model>(args.model_path, args.config_path);
     model->to_cuda();
+    auto workspace = std::make_shared<Qwen3Workspace>(model->config(), 1);
+    std::mutex workspace_mutex;
 
     printf("[server] Model loaded. vocab_size=%lld hidden=%lld layers=%lld\n",
             static_cast<long long>(model->config().vocab_size),
@@ -365,6 +403,8 @@ int main(int argc, char** argv) {
             if (st->max_new_tokens <= 0 || st->max_new_tokens > 4096)
                 st->max_new_tokens = args.max_new_tokens;
             st->model = model;
+            st->workspace = workspace;
+            st->workspace_mutex = &workspace_mutex;
             st->tokenizer = &tokenizer;
             st->trace(std::string("tokenize start stream=") + (stream ? "true" : "false") +
                       " max_tokens=" + std::to_string(st->max_new_tokens));
@@ -408,7 +448,8 @@ int main(int argc, char** argv) {
                 res.set_content(response.dump(-1, ' ', false, json::error_handler_t::replace),
                                 "application/json");
                 st->trace(std::string("finish=") + reason +
-                          " completion_tokens=" + std::to_string(st->completion_tokens()));
+                          " completion_tokens=" + std::to_string(st->completion_tokens()) +
+                          st->tps_str());
             } catch (const std::exception& e) {
                 st->trace(std::string("inference error: ") + e.what());
                 res.status = 500;

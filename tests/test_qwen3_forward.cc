@@ -141,6 +141,19 @@ int main(int argc, char** argv) {
         check_cached_logits(2, 1, model.forward(upload(0, 3)).cpu());
         check_cached_logits(3, 1, logits_cpu);
 
+        Qwen3KVCache workspace_cache(cfg, seq_len);
+        Qwen3Workspace workspace(cfg, 1);
+        model.forward(upload(0, 3), &workspace_cache);
+        Tensor workspace_logits = model.forward(upload(3, 1), &workspace_cache, &workspace).cpu();
+        const auto* workspace_values = workspace_logits.data_ptr<float>();
+        const auto* expected_values = logits_cpu.data_ptr<float>();
+        for (int64_t i = 0; i < workspace_logits.numel(); ++i) {
+            if (!std::isfinite(workspace_values[i]) ||
+                std::abs(workspace_values[i] - expected_values[i]) >
+                    0.15f + 0.02f * std::abs(expected_values[i]))
+                throw std::runtime_error("workspace decode logits differ from non-workspace forward");
+        }
+
         bool rejected = false;
         try {
             model.forward(upload(0, 1), &cache);
@@ -149,7 +162,7 @@ int main(int argc, char** argv) {
         }
         if (!rejected || cache.length() != seq_len)
             throw std::runtime_error("full KV cache accepted another token or changed length");
-        std::cout << "✓ Cached logits match full forward; capacity overflow rejected\n";
+        std::cout << "✓ Cached and workspace decode logits match full forward; capacity overflow rejected\n";
 
         std::cout << "\n[PASS] Forward pass test completed successfully!\n";
         return 0;

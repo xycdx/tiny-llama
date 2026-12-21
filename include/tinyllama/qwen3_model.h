@@ -45,6 +45,22 @@ struct Qwen3Config {
     static Qwen3Config from_json(const std::string& config_path);
 };
 
+// Inference scratch buffers owned by one serialized model runner/worker.
+// A workspace must not be used by concurrent forward calls.
+class Qwen3Workspace {
+public:
+    Qwen3Workspace(const Qwen3Config& config, int64_t max_num_tokens);
+    Qwen3Workspace(const Qwen3Workspace&) = delete;
+    Qwen3Workspace& operator=(const Qwen3Workspace&) = delete;
+
+    int64_t max_num_tokens() const { return max_num_tokens_; }
+
+private:
+    friend class Qwen3Model;
+    int64_t max_num_tokens_;
+    Tensor hidden_, norm_, gate_, up_, ffn_out_;
+};
+
 // 由调用方按请求持有，不在请求之间共享。
 // todo: paged attention
 class Qwen3KVCache {
@@ -123,10 +139,10 @@ public:
 
     // input_ids: [1, seq_len] Int32；返回 [1, 1, vocab_size] FP32 logits。
     // 带缓存时只传入尚未缓存的 token；不带缓存时传入完整序列。
-    Tensor forward(const Tensor& input_ids, Qwen3KVCache* cache = nullptr) const;
+    Tensor forward(const Tensor& input_ids, Qwen3KVCache* cache = nullptr,
+                   Qwen3Workspace* workspace = nullptr) const;
 
 private:
-    Tensor forward_hidden(const Tensor& input_ids, Qwen3KVCache* cache) const;
     Qwen3Config config_;
     std::unordered_map<std::string, Tensor> weights_;
 
@@ -135,7 +151,10 @@ private:
 
     // Transformer 单层前向传播
     Tensor forward_layer(const Tensor& x, int layer_idx,
-                         Qwen3KVCache::Layer* cache, int64_t pos_offset) const;
+                         Qwen3KVCache::Layer* cache, int64_t pos_offset,
+                         Qwen3Workspace* workspace) const;
+    Tensor forward_hidden(const Tensor& input_ids, Qwen3KVCache* cache,
+                          Qwen3Workspace* workspace) const;
 };
 
 }  // namespace tinyllama

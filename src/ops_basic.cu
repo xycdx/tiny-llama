@@ -156,16 +156,23 @@ __global__ void rms_norm_kernel(const __nv_bfloat16* __restrict__ x,
         row_out[i] = __float2bfloat16(float(row_in[i]) * scale * float(w[i]));
 }
 
-Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
+void rms_norm_into(const Tensor& x, const Tensor& weight, Tensor& out, float eps) {
     int64_t hidden = x.dim(-1);
-    if (weight.numel() != hidden) throw std::invalid_argument("rms_norm: weight size mismatch");
-    Tensor out(x.shape(), DType::BFloat16, Device::CUDA);
+    if (weight.numel() != hidden || x.shape() != out.shape() ||
+        x.dtype() != DType::BFloat16 || out.dtype() != DType::BFloat16 ||
+        x.device() != Device::CUDA || out.device() != Device::CUDA)
+        throw std::invalid_argument("rms_norm: incompatible input, weight, or output");
     int threads = row_threads(hidden);
     int smem = (threads / 32) * sizeof(float);
     rms_norm_kernel<<<x.numel() / hidden, threads, smem>>>(
         x.data_ptr<__nv_bfloat16>(), weight.data_ptr<__nv_bfloat16>(),
         out.data_ptr<__nv_bfloat16>(), hidden, eps);
     CUDA_CHECK(cudaGetLastError());
+}
+
+Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
+    Tensor out(x.shape(), DType::BFloat16, Device::CUDA);
+    rms_norm_into(x, weight, out, eps);
     return out;
 }
 
@@ -207,13 +214,14 @@ Tensor attention_values(const Tensor& probs, const Tensor& V) {
     return grouped_gemm(probs, V, false, 1.f);
 }
 
-static Tensor project(const Tensor& x, const Tensor& weight, DType output) {
+static void project_into(const Tensor& x, const Tensor& weight, Tensor& out, DType output) {
     if (weight.ndim() != 2 || x.ndim() < 1 || x.dim(-1) <= 0 || x.dim(-1) != weight.dim(1))
         throw std::invalid_argument("linear: input dimension mismatch");
     const int64_t K = x.dim(-1), M = x.numel() / K, N = weight.dim(0);
     auto shape = x.shape();
     shape.back() = N;
-    Tensor out(shape, output);
+    if (out.shape() != shape || out.dtype() != output || out.device() != Device::CUDA)
+        throw std::invalid_argument("linear: incompatible output tensor");
     constexpr float alpha = 1.f, beta = 0.f;
     auto status = cublasGemmEx(cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
         weight.data_ptr<void>(), CUDA_R_16BF, K, x.data_ptr<void>(), CUDA_R_16BF, K,
@@ -221,7 +229,18 @@ static Tensor project(const Tensor& x, const Tensor& weight, DType output) {
         N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (status != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("cublasGemmEx failed: " + std::to_string(status));
+}
+
+static Tensor project(const Tensor& x, const Tensor& weight, DType output) {
+    auto shape = x.shape();
+    shape.back() = weight.dim(0);
+    Tensor out(shape, output);
+    project_into(x, weight, out, output);
     return out;
+}
+
+void linear_into(const Tensor& x, const Tensor& weight, Tensor& out) {
+    project_into(x, weight, out, DType::BFloat16);
 }
 
 Tensor linear_fp32(const Tensor& x, const Tensor& weight) {

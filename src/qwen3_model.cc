@@ -44,6 +44,20 @@ Qwen3Config Qwen3Config::from_json(const std::string& config_path) {
     return cfg;
 }
 
+Qwen3Workspace::Qwen3Workspace(const Qwen3Config& config, int64_t max_num_tokens)
+    : max_num_tokens_(max_num_tokens) {
+    if (max_num_tokens <= 0 || config.hidden_size <= 0 || config.intermediate_size <= 0)
+        throw std::invalid_argument("Qwen3Workspace: invalid dimensions");
+    const auto activation = [max_num_tokens](int64_t width) {
+        return std::vector<int64_t>{1, max_num_tokens, width};
+    };
+    hidden_ = Tensor(activation(config.hidden_size), DType::BFloat16, Device::CUDA);
+    norm_ = Tensor(activation(config.hidden_size), DType::BFloat16, Device::CUDA);
+    gate_ = Tensor(activation(config.intermediate_size), DType::BFloat16, Device::CUDA);
+    up_ = Tensor(activation(config.intermediate_size), DType::BFloat16, Device::CUDA);
+    ffn_out_ = Tensor(activation(config.hidden_size), DType::BFloat16, Device::CUDA);
+}
+
 Qwen3KVCache::Qwen3KVCache(const Qwen3Config& config, int64_t capacity, int64_t batch_size)
     : batch_size_(batch_size), capacity_(capacity) {
     if (batch_size <= 0 || capacity <= 0 || capacity > config.max_position_embeddings ||
@@ -218,12 +232,50 @@ void Qwen3Model::to_cpu() {
 // ── 推理功能 ─────────────────────────────────────────────────────────────────
 
 Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx,
-                                Qwen3KVCache::Layer* cache, int64_t pos_offset) const {
+                                Qwen3KVCache::Layer* cache, int64_t pos_offset,
+                                Qwen3Workspace* workspace) const {
     // Qwen3 Transformer Layer (简化版本)
     // 1. Input RMSNorm + Self-Attention + Residual
     // 2. Post-Attention RMSNorm + FFN + Residual
 
     const auto& cfg = config_;
+    if (workspace) {
+        const int64_t tokens = x.dim(1);
+        if (tokens > workspace->max_num_tokens_)
+            throw std::invalid_argument("forward: input exceeds workspace token capacity");
+        Tensor norm = workspace->norm_.prefix({1, tokens, cfg.hidden_size});
+        Tensor gate = workspace->gate_.prefix({1, tokens, cfg.intermediate_size});
+        Tensor up = workspace->up_.prefix({1, tokens, cfg.intermediate_size});
+        Tensor hidden = workspace->hidden_.prefix({1, tokens, cfg.hidden_size});
+        Tensor ffn_out = workspace->ffn_out_.prefix({1, tokens, cfg.hidden_size});
+        ops::rms_norm_into(x, get_layer_weight(layer_idx, "input_layernorm.weight"),
+                           norm, cfg.rms_norm_eps);
+        std::string qn_name = "model.layers." + std::to_string(layer_idx) +
+                              ".self_attn.q_norm.weight";
+        std::string kn_name = "model.layers." + std::to_string(layer_idx) +
+                              ".self_attn.k_norm.weight";
+        Tensor attn = ops::mha(norm,
+            get_layer_weight(layer_idx, "self_attn.q_proj.weight"),
+            get_layer_weight(layer_idx, "self_attn.k_proj.weight"),
+            get_layer_weight(layer_idx, "self_attn.v_proj.weight"),
+            get_layer_weight(layer_idx, "self_attn.o_proj.weight"),
+            cfg.num_attention_heads, cfg.num_key_value_heads,
+            cache ? &cache->k : nullptr, cache ? &cache->v : nullptr, pos_offset,
+            static_cast<float>(cfg.rope_theta),
+            has_weight(qn_name) ? &get_layer_weight(layer_idx, "self_attn.q_norm.weight") : nullptr,
+            has_weight(kn_name) ? &get_layer_weight(layer_idx, "self_attn.k_norm.weight") : nullptr,
+            static_cast<float>(cfg.rms_norm_eps));
+        ops::add_into(x, attn, hidden);
+        ops::rms_norm_into(hidden, get_layer_weight(layer_idx, "post_attention_layernorm.weight"),
+                           norm, cfg.rms_norm_eps);
+        ops::linear_into(norm, get_layer_weight(layer_idx, "mlp.gate_proj.weight"), gate);
+        ops::linear_into(norm, get_layer_weight(layer_idx, "mlp.up_proj.weight"), up);
+        ops::silu_into(gate, gate);
+        ops::mul_into(gate, up, gate);
+        ops::linear_into(gate, get_layer_weight(layer_idx, "mlp.down_proj.weight"), ffn_out);
+        ops::add_into(hidden, ffn_out, hidden);
+        return hidden;
+    }
 
     // ── Self-Attention ──
     // Input RMSNorm
@@ -285,7 +337,8 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx,
     return hidden;
 }
 
-Tensor Qwen3Model::forward_hidden(const Tensor& input_ids, Qwen3KVCache* cache) const {
+Tensor Qwen3Model::forward_hidden(const Tensor& input_ids, Qwen3KVCache* cache,
+                                  Qwen3Workspace* workspace) const {
     const int64_t pos_offset = cache ? cache->length_ : 0;
 
     // Host-side progress only; use CUDA_LAUNCH_BLOCKING=1 for synchronous diagnosis.
@@ -298,17 +351,23 @@ Tensor Qwen3Model::forward_hidden(const Tensor& input_ids, Qwen3KVCache* cache) 
     for (int i = 0; i < config_.num_hidden_layers; ++i) {
         if (trace) std::fprintf(stderr, "[forward] layer %d/%lld\n", i + 1,
                                 static_cast<long long>(config_.num_hidden_layers));
-        hidden = forward_layer(hidden, i, cache ? &cache->layers_[i] : nullptr, pos_offset);
+        hidden = forward_layer(hidden, i, cache ? &cache->layers_[i] : nullptr,
+                               pos_offset, workspace);
     }
     if (trace) std::fprintf(stderr, "[forward] transformer layers complete\n");
     return hidden;
 }
 
-Tensor Qwen3Model::forward(const Tensor& input_ids, Qwen3KVCache* cache) const {
+Tensor Qwen3Model::forward(const Tensor& input_ids, Qwen3KVCache* cache,
+                          Qwen3Workspace* workspace) const {
     if (input_ids.ndim() != 2 || input_ids.dim(0) != 1 || input_ids.dim(1) < 1)
         throw std::invalid_argument("forward: expected [1, seq_len] with seq_len > 0");
 
     const int64_t seq_len = input_ids.dim(1);
+    if (workspace && (!cache || seq_len != 1))
+        throw std::invalid_argument("forward: workspace currently supports cached single-token decode only");
+    if (workspace && workspace->max_num_tokens_ < seq_len)
+        throw std::invalid_argument("forward: input exceeds workspace token capacity");
     if (cache) {
         if (cache->batch_size_ != input_ids.dim(0) ||
             cache->layers_.size() != static_cast<size_t>(config_.num_hidden_layers) ||
@@ -320,7 +379,7 @@ Tensor Qwen3Model::forward(const Tensor& input_ids, Qwen3KVCache* cache) const {
             throw std::invalid_argument("forward: input exceeds KV cache or model context capacity");
     }
 
-    Tensor hidden = forward_hidden(input_ids, cache);
+    Tensor hidden = forward_hidden(input_ids, cache, workspace);
     // The final norm and projection are row-local. Keep hidden alive for this view.
     const int64_t width = hidden.dim(-1);
     const size_t offset = (hidden.numel() - width) * dtype_size(hidden.dtype());

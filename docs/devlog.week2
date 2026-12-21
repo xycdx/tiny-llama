@@ -1,2 +1,42 @@
 添加kvcache
-单条decode性能：14.4tps->63.6tps +278%
+single request decode性能：14.4tps->63.6tps(+278%)
+
+$ python3 tests/profile_qwen3_torch.py ../models/Qwen3-8B   '请用中文详细解释 Transformer 的注意力机制。'   --decode-steps 128 --profile-steps 8   --trace qwen3_native_trace.json
+device=NVIDIA H800 backend=tiny-llama batch=1 BF16 KV cache=on
+Fixed-length greedy decode uses the native CPU sampler and ignores EOS.
+decode_steps=128 decode_ms_per_token=15.939 decode_tok/s=62.74 (unprofiled)
+/usr/local/lib/python3.12/dist-packages/torch/profiler/profiler.py:224: UserWarning: Warning: Profiler clears events at the end of each cycle.Only events from the current cycle will be reported.To keep events across cycles, set acc_events=True.
+  _warn_once(
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+                                               cudaFree        34.91%      55.453ms        34.91%      55.453ms       8.708us       0.000us         0.00%       0.000us       0.000us          6368
+                                  tinyllama_decode_step        19.42%      30.842ms        99.99%     158.822ms      19.853ms       0.000us         0.00%       0.000us       0.000us             8
+                                             cudaMemset        13.30%      21.127ms        13.30%      21.127ms       3.318us       0.000us         0.00%       0.000us       0.000us          6368
+                                       cudaLaunchKernel         8.87%      14.085ms        10.23%      16.242ms       3.746us       0.000us         0.00%       0.000us       0.000us          4336
+                                             cudaMalloc         8.42%      13.378ms         8.42%      13.378ms       2.101us       0.000us         0.00%       0.000us       0.000us          6368
+                                       cuLaunchKernelEx         4.62%       7.346ms         4.62%       7.346ms       3.505us       0.000us         0.00%       0.000us       0.000us          2096
+                                    cudaLaunchKernelExC         3.07%       4.879ms         3.07%       4.879ms       3.388us       0.000us         0.00%       0.000us       0.000us          1440
+                                Activity Buffer Request         2.96%       4.696ms         3.98%       6.319ms       2.106ms       0.000us         0.00%       0.000us       0.000us             3
+                                      cudaMemcpy2DAsync         1.79%       2.847ms         1.79%       2.847ms       4.943us       0.000us         0.00%       0.000us       0.000us           576
+                                         cuLaunchKernel         1.04%       1.652ms         1.04%       1.652ms       3.278us       0.000us         0.00%       0.000us       0.000us           504
+                                             cudaMemcpy         0.86%       1.369ms         0.86%       1.369ms      85.585us       0.000us         0.00%       0.000us       0.000us            16
+                                        cudaEventRecord         0.57%     910.901us         0.57%     910.901us       0.629us       0.000us         0.00%       0.000us       0.000us          1448
+                                 cudaDeviceGetAttribute         0.08%     119.835us         0.08%     119.835us       0.238us       0.000us         0.00%       0.000us       0.000us           504
+                                           Buffer Flush         0.06%      89.392us         0.06%      89.392us      89.392us       0.000us         0.00%       0.000us       0.000us             1
+                                        cudaMemsetAsync         0.02%      27.568us         0.02%      27.568us       3.446us       0.000us         0.00%       0.000us       0.000us             8
+                                  cudaDeviceSynchronize         0.01%      14.980us         0.01%      14.980us      14.980us       0.000us         0.00%       0.000us       0.000us             1
+                                  tinyllama_decode_step         0.00%       0.000us         0.00%       0.000us       0.000us     152.822ms       220.07%     152.822ms      19.103ms             8
+                                        Memset (Device)         0.00%       0.000us         0.00%       0.000us       0.000us       6.920ms         9.96%       6.920ms       1.085us          6376
+                       Memcpy HtoD (Pageable -> Device)         0.00%       0.000us         0.00%       0.000us       0.000us       6.241us         0.01%       6.241us       0.780us             8
+tinyllama::ops::embedding_kernel(__nv_bfloat16 const...         0.00%       0.000us         0.00%       0.000us       0.000us      60.447us         0.09%      60.447us       7.556us             8
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+Self CPU time total: 158.837ms
+Self CUDA time total: 69.443ms
+
+Trace: qwen3_native_trace.json (inspect CUDA Runtime calls and GPU kernels in Perfetto)
+
+todo:
+profile显示，当前kernel性能和调度已经够用，但是存在大量的cuda malloc和free调用导致kernel间延迟较高，原因是kernel需要大量的临时中间tenser malloc和free开销
+下一步将实现cuda内存池（cudaMallocAsync）
+cudaMallocAsync需要绑定stream，当前stream没有分离

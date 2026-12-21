@@ -13,7 +13,7 @@ A minimal LLM inference engine built from scratch in C++/CUDA.
 
 ## Inference precision
 
-Inference uses W16A16 (BF16), targeting NVIDIA Ampere or newer (SM80+, CUDA 11+).
+Inference uses W16A16 (BF16), targeting NVIDIA Ampere or newer (SM80+, CUDA 11.2+).
 `load_safetensors` copies BF16 weights directly and converts F16/F32 weights to BF16.
 Hidden states, attention probabilities and optional MHA KV buffers use the
 weight dtype. Attention scores and cuBLAS GEMM accumulators are FP32. Normalization,
@@ -27,26 +27,33 @@ internal accumulation and logits type, not a selectable model precision.
 ## Build
 
 ```sh
-
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=90
 
+# build all
 cmake --build build -j8
+
+#profile
+cmake --build build -j8 --target server profile_qwen3_native
+
+python3 tests/profile_qwen3_torch.py ../models/Qwen3-8B \
+  '请用中文详细解释 Transformer 的注意力机制。' \
+  --decode-steps 128 \
+  --profile-steps 8 \
+  --trace qwen3_async_pool_trace.json
 ```
 
 ## Test
 
 ```sh
-# 运行所有测试
+# run all tests
 cd build
 ctest
 ```
 
-# 不依赖真实模型的精度测试
+# single request
 ```
-ctest -R '^(bf16_loader|bf16_ops)$' --output-on-failure
-```
-# 单条请求
-```
+./server --model ../../models/Qwen3-8B/ --port 8090
+
 curl http://127.0.0.1:8090/v1/chat/completions   -H 'Content-Type: application/json'   -d '{
     "model": "qwen3",
     "messages": [{"role": "user", "content": "请用中文解释 Transformer 的注意力机制。"}],

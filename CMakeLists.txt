@@ -26,7 +26,7 @@ else()
 endif()
 
 # ── cuBLAS ────────────────────────────────────────────────────────────────────
-find_package(CUDAToolkit 11.0 REQUIRED)
+find_package(CUDAToolkit 11.2 REQUIRED)
 
 # ── third-party: safetensors-cpp (header-only, implementation compiled here) ──
 set(SAFETENSORS_DIR ${CMAKE_SOURCE_DIR}/third_party/safetensors-cpp)

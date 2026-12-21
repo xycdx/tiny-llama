@@ -147,6 +147,29 @@ public:
         return out;
     }
 
+    // Return a contiguous prefix view of preallocated storage. Unlike view(),
+    // the prefix may contain fewer elements than the owning Tensor.
+    Tensor prefix(std::vector<int64_t> new_shape) const {
+        if (!is_contiguous()) throw std::invalid_argument("prefix: tensor must be contiguous");
+        int64_t requested = 1;
+        for (int64_t dim : new_shape) {
+            if (dim <= 0) throw std::invalid_argument("prefix: dimensions must be positive");
+            if (requested > numel() / dim)
+                throw std::invalid_argument("prefix: requested shape exceeds storage");
+            requested *= dim;
+        }
+        Tensor out;
+        out.shape_ = std::move(new_shape);
+        out.dtype_ = dtype_;
+        out.device_ = device_;
+        out.data_ = data_;
+        out.owns_data_ = false;
+        out.cuda_storage_ = cuda_storage_;
+        out.cpu_storage_ = cpu_storage_;
+        out.compute_strides();
+        return out;
+    }
+
     Tensor transpose(int dim0, int dim1) const {
         if (dim0 < 0) dim0 += ndim();
         if (dim1 < 0) dim1 += ndim();
