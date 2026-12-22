@@ -199,13 +199,14 @@ int main(int argc, char** argv) {
         bool first_token = true;
         double first_token_ms = 0.0;
 
+        Qwen3KVCache cache(cfg, static_cast<int64_t>(ids.size()) + args.max_tokens);
         for (int step = 0; step < args.max_tokens; ++step) {
-            Tensor input_ids({1, static_cast<int64_t>(ids.size())},
-                             DType::Int32, Device::CUDA);
-            input_ids.copy_from_cpu(ids.data(), ids.size() * sizeof(int32_t));
+            const int64_t offset = cache.length();
+            const int64_t count = static_cast<int64_t>(ids.size()) - offset;
+            Tensor input_ids({1, count}, DType::Int32, Device::CUDA);
+            input_ids.copy_from_cpu(ids.data() + offset, count * sizeof(int32_t));
 
-            // 只需要最后一个位置的 logits
-            Tensor logits = model.forward(input_ids).cpu();
+            Tensor logits = model.forward(input_ids, &cache).cpu();
             if (logits.dtype() != DType::Float32 ||
                 logits.numel() != vocab_size)
                 throw std::runtime_error("expected [1, 1, vocab_size] FP32 logits");

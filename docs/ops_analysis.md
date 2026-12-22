@@ -20,7 +20,7 @@
 - `attention_softmax()`：融合 causal mask 的 FP32 softmax，输出 BF16 probabilities。
 - `attention_values()`：probabilities 与 V 的 GQA 分组 GEMM，输出 BF16。
 - `rope_()`：`mha()` 完成可选的 Q/K RMSNorm 后，调用此算子原地旋转 Q 和 K。
-- 可选 KV buffers：算子层可接收按请求独立分配的 K/V 缓冲；模型 Server 路径当前未启用此缓存。
+- KV Cache：Server 为每个请求独立持有各层 CUDA BF16 K/V，形状为 `[batch, capacity, n_kv_heads, head_dim]`。Prefill 写入完整 prompt，后续每步只追加一个 token。当前模型使用 `batch = 1`，不合并并发请求。
 
 ## 验证范围
 

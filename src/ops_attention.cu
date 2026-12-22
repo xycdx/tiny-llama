@@ -12,7 +12,7 @@ namespace ops {
 
 // Copy storage bits without rounding. Input sequence capacity can exceed s
 // when reading the valid prefix of a batched KV cache.
-// todo: 使用直接支持 [B, S, H, D] 布局的 Flash Attention Kernel，或者重新设计 GEMM 的访存方式，消除显式转置。
+// todo: 使用直接支持 [B, S, H, D] 布局的 Flash Attention Kernel
 template<bool to_head_major>
 __global__ void transpose_heads(const __nv_bfloat16* src, __nv_bfloat16* dst,
                                 int64_t s, int64_t src_s,

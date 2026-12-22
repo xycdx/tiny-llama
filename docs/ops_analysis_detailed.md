@@ -29,7 +29,9 @@
 2. `attention_softmax(scores, pos_offset)` 在 FP32 中做稳定 softmax，并将未来位置屏蔽融合进 kernel，输出 BF16 概率。
 3. `attention_values(probs, V)` 计算概率与 V 的分组矩阵乘，输出 BF16 attention 输出。
 
-Q heads 按连续分组映射到 KV heads；每个 KV head 对应 `n_heads / n_kv_heads` 个 Q heads。KV buffers 是可选的算子接口，要求由调用方按请求独立管理；当前 Qwen3 `forward()` 每次重算完整输入序列，并未接入模型级 KV Cache。
+Q heads 按连续分组映射到 KV heads；每个 KV head 对应 `n_heads / n_kv_heads` 个 Q heads。Server 每个请求独立持有 `Qwen3KVCache`，每层各分配一个 K 和 V，形状为 `[batch, capacity, n_kv_heads, head_dim]`。K 保存 QK-Norm（如启用）和 RoPE 之后的结果，V 保存投影后的结果。Server 按 `prompt_tokens + max_tokens` 预分配，不在解码时扩容。
+
+`forward(input_ids, &cache)` 只处理还未缓存的 token；所有层使用同一个历史长度作为 RoPE 和写入偏移，在整次前向提交后更新长度。`forward(input_ids)` 仍可跑无缓存的完整序列。模型当前只接受 `batch = 1`，batch 维度为将来组批预留。Attention 每步仍会读取并重排有效 K/V 前缀。
 
 ## 精简后的公开算子 API
 

@@ -39,3 +39,8 @@ add_test(NAME qwen3_simple_test COMMAND test_qwen3_simple ${TINYLLAMA_TEST_MODEL
 add_executable(test_qwen3_stream test_qwen3_stream.cc)
 target_link_libraries(test_qwen3_stream PRIVATE tinyllama)
 add_test(NAME qwen3_stream_test COMMAND test_qwen3_stream ${TINYLLAMA_TEST_MODEL_DIR} "Hello" 8)
+
+# Optional in-process bridge for tests/profile_qwen3_torch.py.
+set_target_properties(tinyllama PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(profile_qwen3_native SHARED EXCLUDE_FROM_ALL profile_qwen3_native.cc)
+target_link_libraries(profile_qwen3_native PRIVATE tinyllama)

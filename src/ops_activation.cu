@@ -25,18 +25,31 @@ __global__ void elementwise_kernel(const __nv_bfloat16* a, const __nv_bfloat16* 
 }
 
 template<ElementOp op>
-static Tensor elementwise(const Tensor& a, const Tensor* b = nullptr) {
-    if (b) {
-        if (a.numel() != b->numel()) throw std::invalid_argument("elementwise: size mismatch");
-    }
-    Tensor out(a.shape(), DType::BFloat16, Device::CUDA);
+static void elementwise_into(const Tensor& a, const Tensor* b, Tensor& out) {
+    if (a.shape() != out.shape() || a.dtype() != DType::BFloat16 ||
+        out.dtype() != DType::BFloat16 || a.device() != Device::CUDA ||
+        out.device() != Device::CUDA || (b && a.shape() != b->shape()))
+        throw std::invalid_argument("elementwise: incompatible input or output");
     elementwise_kernel<op><<<(a.numel() + 255) / 256, 256>>>(
         a.data_ptr<__nv_bfloat16>(), b ? b->data_ptr<__nv_bfloat16>() : nullptr,
         out.data_ptr<__nv_bfloat16>(), a.numel());
     CUDA_CHECK(cudaGetLastError());
+}
+
+template<ElementOp op>
+static Tensor elementwise(const Tensor& a, const Tensor* b = nullptr) {
+    Tensor out(a.shape(), DType::BFloat16, Device::CUDA);
+    elementwise_into<op>(a, b, out);
     return out;
 }
 
+void silu_into(const Tensor& x, Tensor& out) { elementwise_into<ElementOp::Silu>(x, nullptr, out); }
+void mul_into(const Tensor& a, const Tensor& b, Tensor& out) {
+    elementwise_into<ElementOp::Mul>(a, &b, out);
+}
+void add_into(const Tensor& a, const Tensor& b, Tensor& out) {
+    elementwise_into<ElementOp::Add>(a, &b, out);
+}
 Tensor silu(const Tensor& x) { return elementwise<ElementOp::Silu>(x); }
 Tensor mul(const Tensor& a, const Tensor& b) { return elementwise<ElementOp::Mul>(a, &b); }
 Tensor add(const Tensor& a, const Tensor& b) { return elementwise<ElementOp::Add>(a, &b); }
