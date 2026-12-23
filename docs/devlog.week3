@@ -41,22 +41,6 @@ Self CUDA time total: 69.792ms
 加入workspace内存管理，decode tps 89.6
 sglang在disable-cuda-graph下deocde 76.36tps，开启cuda graph 153tps
 
+当前decode tps 120.5
 todo：
-接入fa
 接入cuda graph
-对比sglang profile，快在哪里
-pd哪些算子需要区分？
-算子	Prefill	Decode	是否建议区分
-Embedding	普通 Kernel	普通 Kernel	否
-RMSNorm	多行并行规约	单行规约，可融合	暂时不用
-QKV Linear	GEMM	GEMV / Small-M GEMM	是
-QK-Norm	普通 Kernel	可以融合 RoPE	可选
-RoPE	多 Token 并行	单 Token + Cache 写入	可选
-Attention	FlashAttention-3	Flash Decoding / Split-KV	重点区分
-Output Linear	GEMM	GEMV	是
-FFN Gate/Up	GEMM	GEMV	是
-SiLU + Mul	融合 Kernel	融合 Kernel	可以共用
-FFN Down	GEMM	GEMV	是
-Residual Add	融合 RMSNorm	融合 RMSNorm	可以共用
-LM Head	只计算最后一个 Token	只计算当前 Token	否
-最值得区分的是 Attention 和 Linear。

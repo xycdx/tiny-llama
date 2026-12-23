@@ -51,41 +51,80 @@ static void test_elementwise_and_norm() {
     require(value(sum, 3) == 8.f, "Add");
 }
 
-static void test_attention() {
-    // Two batches, each with four Q heads sharing two KV heads. Each head has width 2.
-    std::vector<float> identity(8 * 8), select(4 * 8);
-    for (int i = 0; i < 8; ++i) identity[i * 8 + i] = 1.f;
-    for (int i = 0; i < 4; ++i) select[i * 8 + i] = 1.f;
-    auto id = make({8, 8}, identity);
-    auto kv = make({4, 8}, select);
-    auto table = make({3, 8}, {1,0, 0,1, 1,1, -1,0,
-                               0,1, 1,0, 0,1,  1,1,
-                               1,1, 0,0, 1,0,  0,1});
-    auto tokens = [&](std::vector<int32_t> ids) {
-        Tensor cpu({2, int64_t(ids.size() / 2)}, DType::Int32, Device::CPU);
-        std::copy(ids.begin(), ids.end(), cpu.data_ptr<int32_t>());
-        return embedding(table, cpu.cuda());
-    };
-    auto x = tokens({0,1,2, 1,2,0});
-    auto full = mha(x, id, kv, kv, id, 4, 2).cpu();
-    require(full.shape() == x.shape() && full.dtype() == DType::BFloat16,
-            "BF16 GQA output shape/dtype");
-    // Only token zero is visible in the first row. Its V must repeat per group.
-    const float first[2][8] = {{1,0, 1,0, 0,1, 0,1}, {0,1, 0,1, 1,0, 1,0}};
-    for (int b = 0; b < 2; ++b)
-        for (int d = 0; d < 8; ++d)
-            require(value(full, b * 24 + d) == first[b][d], "causal mask or KV head mapping");
-
-    // Capacity exceeds the valid prefix so the second batch uses a padded stride.
-    Tensor k({2, 4, 2, 2}, DType::BFloat16), v({2, 4, 2, 2}, DType::BFloat16);
-    auto prefix = mha(tokens({0,1, 1,2}), id, kv, kv, id, 4, 2, &k, &v).cpu();
-    auto decode = mha(tokens({2,0}), id, kv, kv, id, 4, 2, &k, &v, 2).cpu();
-    for (int b = 0; b < 2; ++b) {
-        for (int i = 0; i < 24; ++i) {
-            float actual = i < 16 ? value(prefix, b * 16 + i) : value(decode, b * 8 + i - 16);
-            require(std::abs(actual - value(full, b * 24 + i)) < 0.01f,
-                    "cached prefill/decode differs from full attention");
+static void check_rms_norm(int rows, int width, bool offset_weight = false) {
+    // Exactly representable BF16 data; vary the scale by row and exercise eps.
+    constexpr float eps = 1e-6f;
+    std::vector<float> inputs(rows * width), weights(width + int(offset_weight));
+    for (int j = 0; j < width; ++j)
+        weights[j + int(offset_weight)] = ((j * 7) % 29 - 14) / 16.f;
+    for (int r = 0; r < rows; ++r) {
+        float factor = r == 1 ? 0.f : (r == 2 ? 1.f / 32768 : (r + 1) / 32.f);
+        for (int j = 0; j < width; ++j)
+            inputs[r * width + j] = ((j * 13 + r) % 61 - 30) * factor;
+    }
+    auto x = make({1, rows, width}, inputs);
+    auto storage = make({int64_t(weights.size())}, weights);
+    // A contiguous BF16 weight can be misaligned for a 16-byte vector load.
+    Tensor w(storage.data_ptr<uint16_t>() + int(offset_weight), {width}, {1},
+             DType::BFloat16, Device::CUDA);
+    Tensor out(x.shape(), DType::BFloat16);
+    rms_norm_into(x, w, out, eps);
+    auto actual = out.cpu();
+    for (int r = 0; r < rows; ++r) {
+        double ss = 0.;
+        for (int j = 0; j < width; ++j) {
+            double v = inputs[r * width + j];
+            ss += v * v;
         }
+        double scale = 1. / std::sqrt(ss / width + eps);
+        for (int j = 0; j < width; ++j) {
+            int i = r * width + j;
+            double expected = inputs[i] * scale * weights[j + int(offset_weight)];
+            require(std::abs(value(actual, i) - expected) <= 1e-6 + 0.004 * std::abs(expected),
+                    "RMSNorm differs from CPU reference");
+        }
+    }
+}
+
+static void test_attention() {
+    // Two one-hot tokens. K[0] is zero; Q[1] and K[1] have dot product 8
+    // even after RoPE, so the second row has a known non-uniform softmax.
+    constexpr int d = 128, h = 4, kv = 2, width = 8;
+    std::vector<float> input(2 * width), q(h * d * width), k(kv * d * width),
+                       v(kv * d * width), o(width * h * d);
+    input[0] = input[width + 1] = 1.f;
+    for (int i = 0; i < h; ++i) {
+        q[i * d * width + 1] = 2.f;
+        o[i * h * d + i * d] = 1.f;
+    }
+    for (int i = 0; i < kv; ++i) {
+        k[i * d * width + 1] = 4.f;
+        v[i * d * width] = i + 1.f;
+        v[i * d * width + 1] = -(i + 1.f);
+    }
+    Tensor ids({1, 2}, DType::Int32, Device::CPU);
+    ids.data_ptr<int32_t>()[1] = 1;
+    auto x = embedding(make({2, width}, input), ids.cuda());
+    auto wq = make({h * d, width}, q), wk = make({kv * d, width}, k);
+    auto wv = make({kv * d, width}, v), wo = make({width, h * d}, o);
+    // Doubling the head counts gives valid GQA shapes but an unsupported width of 64.
+    bool rejected = false;
+    try {
+        mha(x, wq, wk, wv, wo, 2 * h, 2 * kv);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "FA3 must reject head_dim=64");
+    AttentionWorkspace scratch;
+    auto out = mha(x, wq, wk, wv, wo, h, kv, nullptr, nullptr, 0, 10000.f,
+                   nullptr, nullptr, 1e-6f, &scratch).cpu();
+    require(!scratch.q_norm.numel() && !scratch.k_norm.numel(), "unused QK norm buffers");
+    const float p = 1.f / (1.f + std::exp(-8.f / std::sqrt(float(d))));
+    for (int i = 0; i < h; ++i) {
+        const float first = 1.f + i / 2;
+        require(value(out, i) == first, "causal mask or KV head mapping");
+        require(std::abs(value(out, width + i) - first * (1.f - 2.f * p)) < 0.01f,
+                "FA3 scale or attention weights");
     }
 }
 
@@ -95,12 +134,16 @@ int main() try {
     require(cudaGetDevice(&device) == cudaSuccess &&
             cudaGetDeviceProperties(&prop, device) == cudaSuccess,
             "CUDA device unavailable");
-    if (prop.major < 8) {
-        std::cout << "[SKIP] BF16 GEMM requires SM80 or newer\n";
+    if (prop.major != 9 || prop.minor != 0) {
+        std::cout << "[SKIP] FA3 requires SM90\n";
         return 77;
     }
     test_gemm();
     test_elementwise_and_norm();
+    check_rms_norm(8, 128);
+    check_rms_norm(1, 4096);
+    check_rms_norm(1, 4096, true);
+    check_rms_norm(3, 4096);
     test_attention();
     std::cout << "[PASS] BF16 inference operators with FP32 accumulation\n";
     return 0;

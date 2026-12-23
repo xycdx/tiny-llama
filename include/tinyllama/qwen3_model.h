@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tensor.h"
+#include "ops.h"
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -59,6 +59,7 @@ private:
     friend class Qwen3Model;
     int64_t max_num_tokens_;
     Tensor hidden_, norm_, gate_, up_, ffn_out_;
+    ops::AttentionWorkspace attention_;
 };
 
 // 由调用方按请求持有，不在请求之间共享。
