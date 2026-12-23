@@ -84,6 +84,8 @@ Qwen3Model::Qwen3Model(const std::string& model_path,
     fs::path cfg = config_path.empty() ? dir / "config.json" : fs::path(config_path);
     bool has_cfg = fs::is_regular_file(cfg, ec);
     if (has_cfg) config_ = Qwen3Config::from_json(cfg.string());
+    if (has_cfg && config_.head_dim != 128)
+        throw std::invalid_argument("Qwen3: FlashAttention-3 requires head_dim=128");
 
     // Load all floating weights directly into BF16 storage.
     weights_ = load_safetensors(model_path);
@@ -112,11 +114,7 @@ void Qwen3Model::infer_config_from_weights() {
         }
     }
 
-    // Qwen3: q_proj 输出 [num_heads * head_dim, hidden]，k_proj 输出 [num_kv_heads * head_dim, hidden]。
-    // head_dim 无法仅从权重唯一确定（与 n_heads 的组合可得到相同乘积），所以按
-    // Qwen3 常见 head_dim {64, 128} 试探，取能同时整除 q/k、且满足 GQA 比例
-    // （n_heads % n_kv_heads == 0）的第一个组合。
-    // 注意：最可靠的方式是传入 config.json（含 "head_dim" 字段）。
+    // Without config.json, infer head counts using the compiled FA3 head width.
     int64_t q_dim = -1, k_dim = -1;
     if (has_weight("model.layers.0.self_attn.q_proj.weight")) {
         const auto& q = get_layer_weight(0, "self_attn.q_proj.weight");
@@ -126,18 +124,15 @@ void Qwen3Model::infer_config_from_weights() {
         const auto& k = get_layer_weight(0, "self_attn.k_proj.weight");
         if (k.ndim() == 2) k_dim = k.dim(0);
     }
-    for (int64_t hd : {int64_t(64), int64_t(128)}) {
-        if (q_dim > 0 && k_dim > 0 && q_dim % hd == 0 && k_dim % hd == 0) {
-            int64_t nh  = q_dim / hd;
-            int64_t nkv = k_dim / hd;
-            if (nh > 0 && nkv > 0 && nh % nkv == 0) {
-                config_.head_dim            = hd;
-                config_.num_attention_heads = nh;
-                config_.num_key_value_heads = nkv;
-                break;
-            }
-        }
-    }
+    constexpr int64_t hd = 128;
+    if (q_dim <= 0 || k_dim <= 0 || q_dim % hd || k_dim % hd || q_dim % k_dim)
+        throw std::invalid_argument("Qwen3: incompatible FA3 projection dimensions");
+    for (const auto* key : {"model.layers.0.self_attn.q_norm.weight", "model.layers.0.self_attn.k_norm.weight"})
+        if (has_weight(key) && get_weight(key).numel() != hd)
+            throw std::invalid_argument("Qwen3: FlashAttention-3 requires head_dim=128");
+    config_.head_dim = hd;
+    config_.num_attention_heads = q_dim / hd;
+    config_.num_key_value_heads = k_dim / hd;
 
     // 统计层数
     config_.num_hidden_layers = 0;
@@ -247,14 +242,15 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx,
         Tensor gate = workspace->gate_.prefix({1, tokens, cfg.intermediate_size});
         Tensor up = workspace->up_.prefix({1, tokens, cfg.intermediate_size});
         Tensor hidden = workspace->hidden_.prefix({1, tokens, cfg.hidden_size});
-        Tensor ffn_out = workspace->ffn_out_.prefix({1, tokens, cfg.hidden_size});
+        // Each output projection is consumed by its residual add before the next one.
+        Tensor projected = workspace->ffn_out_.prefix({1, tokens, cfg.hidden_size});
         ops::rms_norm_into(x, get_layer_weight(layer_idx, "input_layernorm.weight"),
                            norm, cfg.rms_norm_eps);
         std::string qn_name = "model.layers." + std::to_string(layer_idx) +
                               ".self_attn.q_norm.weight";
         std::string kn_name = "model.layers." + std::to_string(layer_idx) +
                               ".self_attn.k_norm.weight";
-        Tensor attn = ops::mha(norm,
+        ops::mha(norm,
             get_layer_weight(layer_idx, "self_attn.q_proj.weight"),
             get_layer_weight(layer_idx, "self_attn.k_proj.weight"),
             get_layer_weight(layer_idx, "self_attn.v_proj.weight"),
@@ -264,16 +260,16 @@ Tensor Qwen3Model::forward_layer(const Tensor& x, int layer_idx,
             static_cast<float>(cfg.rope_theta),
             has_weight(qn_name) ? &get_layer_weight(layer_idx, "self_attn.q_norm.weight") : nullptr,
             has_weight(kn_name) ? &get_layer_weight(layer_idx, "self_attn.k_norm.weight") : nullptr,
-            static_cast<float>(cfg.rms_norm_eps));
-        ops::add_into(x, attn, hidden);
+            static_cast<float>(cfg.rms_norm_eps), &workspace->attention_, &projected);
+        ops::add_into(x, projected, hidden);
         ops::rms_norm_into(hidden, get_layer_weight(layer_idx, "post_attention_layernorm.weight"),
                            norm, cfg.rms_norm_eps);
         ops::linear_into(norm, get_layer_weight(layer_idx, "mlp.gate_proj.weight"), gate);
         ops::linear_into(norm, get_layer_weight(layer_idx, "mlp.up_proj.weight"), up);
         ops::silu_into(gate, gate);
         ops::mul_into(gate, up, gate);
-        ops::linear_into(gate, get_layer_weight(layer_idx, "mlp.down_proj.weight"), ffn_out);
-        ops::add_into(hidden, ffn_out, hidden);
+        ops::linear_into(gate, get_layer_weight(layer_idx, "mlp.down_proj.weight"), projected);
+        ops::add_into(hidden, projected, hidden);
         return hidden;
     }
 

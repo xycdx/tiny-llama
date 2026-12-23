@@ -16,12 +16,10 @@
 
 ### Attention 内部算子
 
-- `attention_scores()`：GQA 分组 QKᵀ，FP32 scores。
-- `attention_softmax()`：融合 causal mask 的 FP32 softmax，输出 BF16 probabilities。
-- `attention_values()`：probabilities 与 V 的 GQA 分组 GEMM，输出 BF16。
 - `rope_()`：`mha()` 完成可选的 Q/K RMSNorm 后，调用此算子原地旋转 Q 和 K。
+- `flash_attention()`：仅使用 FlashAttention-3（SM90、BF16、`head_dim=128`）。Prefill 使用右下对齐的因果遮罩，单 token GQA Decode 启用 PackGQA。
 - KV Cache：Server 为每个请求独立持有各层 CUDA BF16 K/V，形状为 `[batch, capacity, n_kv_heads, head_dim]`。Prefill 写入完整 prompt，后续每步只追加一个 token。当前模型使用 `batch = 1`，不合并并发请求。
 
 ## 验证范围
 
-`tests/test_bf16_ops.cc` 覆盖 BF16 Linear、FP32 LM Head 输出、RMSNorm、逐元素算子、Embedding、GQA 和可选 KV buffer。由于 CUDA 依赖，算子数值测试需要支持 BF16 的 NVIDIA GPU（SM80+）。Loader 的 BF16/F16/F32 转换测试可独立于 GPU 运行。
+`tests/test_bf16_ops.cc` 覆盖 BF16 Linear、FP32 LM Head 输出、RMSNorm、逐元素算子、Embedding 和 GQA。`tests/test_flash_attention.cc` 验证分块 Prefill、KV Cache 和 Decode 工作区复用。这两项测试需要 SM90 GPU。Loader 的 BF16/F16/F32 转换测试可独立于 GPU 运行。

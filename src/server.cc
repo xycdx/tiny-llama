@@ -12,8 +12,8 @@
 //            [--max-tokens 512]
 //   --model 可以是单个 .safetensors 文件、*.safetensors.index.json 或模型目录
 //   （目录/分片会自动合并加载）；--tokenizer / --config 不传时自动读取模型同目录下的
-//   tokenizer.json / config.json。--config 仍建议显式提供（尤其是无 config.json 的
-//   单文件权重：仅靠权重推断 head_dim 存在歧义，Qwen3 常见取值为 64/128）。
+//   tokenizer.json / config.json。当前 FA3 仅支持 head_dim=128，缺少 config.json 时
+//   也按此维度推断注意力头数。
 //
 
 #include "httplib.h"

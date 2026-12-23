@@ -14,6 +14,12 @@ target_link_libraries(test_bf16_ops PRIVATE tinyllama)
 add_test(NAME bf16_ops COMMAND test_bf16_ops)
 set_tests_properties(bf16_ops PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(test_flash_attention test_flash_attention.cc)
+target_include_directories(test_flash_attention PRIVATE ${SAFETENSORS_DIR})
+target_link_libraries(test_flash_attention PRIVATE tinyllama)
+add_test(NAME flash_attention COMMAND test_flash_attention)
+set_tests_properties(flash_attention PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(test_load_model test_load_model.cc)
 target_link_libraries(test_load_model PRIVATE tinyllama)
 target_include_directories(test_load_model PRIVATE
